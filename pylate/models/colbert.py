@@ -219,6 +219,7 @@ class ColBERT(SentenceTransformer):
         tokenizer_kwargs: dict | None = None,
         config_kwargs: dict | None = None,
         model_card_data: PylateModelCardData | None = None,
+        use_role_prompts: Literal["auto","always","never"] = "auto",
     ) -> None:
         self.query_prefix = query_prefix
         self.document_prefix = document_prefix
@@ -250,6 +251,7 @@ class ColBERT(SentenceTransformer):
             config_kwargs=config_kwargs,
             model_card_data=model_card_data,
         )
+        self.use_role_prompts = use_role_prompts
         hidden_size = self[0].get_word_embedding_dimension()
 
         # Add a linear projection layer to the model in order to project the embeddings to the desired size.
@@ -440,6 +442,18 @@ class ColBERT(SentenceTransformer):
         if not self.do_query_expansion:
             self.attend_to_expansion_tokens = False
 
+    def _get_role_prompt(self, is_query: bool) -> Optional[str]:
+        """Return SentenceTransformers role prompt if available."""
+        if self.use_role_prompts == "never":
+            return None
+        key = "query" if is_query else "document"
+        prompt = (self.prompts or {}).get(key)
+        if prompt:
+            return prompt
+        if self.use_role_prompts == "always":
+            return "Query: " if is_query else "Passage: "
+        return None
+
     @staticmethod
     def load(input_path) -> "ColBERT":
         return ColBERT(model_name_or_path=input_path)
@@ -610,7 +624,7 @@ class ColBERT(SentenceTransformer):
 
             # Some models require removing the prompt before pooling (e.g. Instructor, Grit).
             # Tracking the prompt length allow us to remove the prompt during pooling.
-            tokenized_prompt = self.tokenize([prompt])
+            tokenized_prompt = self._first_module().tokenize([prompt])
             if "input_ids" in tokenized_prompt:
                 extra_features["prompt_length"] = (
                     tokenized_prompt["input_ids"].shape[-1] - 1
@@ -1064,11 +1078,12 @@ class ColBERT(SentenceTransformer):
             dict[str, torch.Tensor]: A dictionary of tensors with the tokenized texts, including "input_ids",
                 "attention_mask", and optionally "token_type_ids".
         """
-        # Set max sequence length based on whether the input is a query or document
+        # Choose between SentenceTransformers text prompts and legacy [Q]/[D] token
+        role_prompt = self._get_role_prompt(is_query)
+        use_special_prefix_token = role_prompt is None
+
         max_length = self.query_length if is_query else self.document_length
-        self._first_module().max_seq_length = (
-            max_length - 1
-        )  # Subtract 1 for the prefix token
+        self._first_module().max_seq_length = max_length - (1 if use_special_prefix_token else 0)
 
         # Pad queries (if query expansion) and handle padding for documents if specified
         tokenize_args = (
@@ -1078,24 +1093,20 @@ class ColBERT(SentenceTransformer):
         )
 
         # Tokenize the texts
+        if role_prompt is not None:
+            if isinstance(texts, list):
+                texts = [role_prompt + t for t in texts]
+            else:
+                texts = role_prompt + texts
+
         tokenized_outputs = self._first_module().tokenize(texts, **tokenize_args)
 
-        # Determine prefix ID based on input type
-        prefix_id = self.query_prefix_id if is_query else self.document_prefix_id
-
-        # Insert prefix token and update attention mask
-        tokenized_outputs["input_ids"] = self.insert_prefix_token(
-            tokenized_outputs["input_ids"], prefix_id
-        )
-        tokenized_outputs["attention_mask"] = self.insert_prefix_token(
-            tokenized_outputs["attention_mask"], 1
-        )
-
-        # Update token type IDs if they exist
-        if "token_type_ids" in tokenized_outputs:
-            tokenized_outputs["token_type_ids"] = self.insert_prefix_token(
-                tokenized_outputs["token_type_ids"], 0
-            )
+        if use_special_prefix_token:
+            prefix_id = self.query_prefix_id if is_query else self.document_prefix_id
+            tokenized_outputs["input_ids"] = self.insert_prefix_token(tokenized_outputs["input_ids"], prefix_id)
+            tokenized_outputs["attention_mask"] = self.insert_prefix_token(tokenized_outputs["attention_mask"], 1)
+            if "token_type_ids" in tokenized_outputs:
+                tokenized_outputs["token_type_ids"] = self.insert_prefix_token(tokenized_outputs["token_type_ids"], 0)
 
         # Adjust attention mask for expansion tokens if required
         if is_query and self.attend_to_expansion_tokens:
